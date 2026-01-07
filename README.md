@@ -13,6 +13,17 @@ environment.
 
 Just run `pip install boostedblob`. boostedblob requires Python 3.10 or better.
 
+## Optional telemetry (OpenTelemetry)
+
+If your application already configures OpenTelemetry, you can have boostedblob emit an event
+for each HTTP request:
+```sh
+pip install boostedblob[otel]
+BBB_OTEL=1
+```
+Events are added to the current span when one is recording. boostedblob does not configure
+exporters or create spans by itself.
+
 ## Usage
 
 For an overview and list of commands:

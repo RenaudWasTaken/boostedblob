@@ -18,6 +18,58 @@ from .globals import config
 from .xml import dict_to_xml, etree
 
 
+def _otel_add_request_event(
+    *,
+    request: Request,
+    attempt: int,
+    duration_s: float,
+    status: int | None = None,
+    error_type: str | None = None,
+    retrying: bool | None = None,
+) -> None:
+    if not config.otel_enabled:
+        return
+
+    try:
+        from opentelemetry import trace
+    except Exception:
+        return
+
+    try:
+        span = trace.get_current_span()
+    except Exception:
+        return
+
+    if span is None or not span.is_recording():
+        return
+
+    url = urllib.parse.urlparse(request.url)
+    attributes: dict[str, Any] = {
+        "http.method": request.method,
+        "bbb.request.attempt": attempt,
+        "bbb.request.duration_ms": int(duration_s * 1000),
+    }
+    if url.scheme:
+        attributes["url.scheme"] = url.scheme
+    if url.hostname:
+        attributes["server.address"] = url.hostname
+    if url.path:
+        attributes["url.path"] = url.path
+    if url.port is not None:
+        attributes["server.port"] = url.port
+    if status is not None:
+        attributes["http.response.status_code"] = status
+    if error_type is not None:
+        attributes["error.type"] = error_type
+    if retrying is not None:
+        attributes["bbb.request.retrying"] = retrying
+
+    try:
+        span.add_event("bbb.request", attributes=attributes)
+    except Exception:
+        return
+
+
 @dataclass(frozen=True)
 class RawRequest:
     method: str
@@ -106,6 +158,7 @@ class Request:
                 jitter_fraction=config.backoff_jitter_fraction,
             )
         ):
+            attempt_start = time.time()
             now = time.time()
             if (now - last_auth_t) > config.request_reauth_seconds:
                 if self.auth is not None:
@@ -127,15 +180,36 @@ class Request:
                         if hostname and hostname.endswith(".blob.core.windows.net"):
                             if await _bad_hostname_check(hostname):
                                 raise FileNotFoundError(hostname) from None
+                    _otel_add_request_event(
+                        request=self,
+                        attempt=attempt + 1,
+                        duration_s=time.time() - attempt_start,
+                        error_type=type(e).__name__,
+                        retrying=attempt < config.retry_limit,
+                    )
                     error = RequestFailure(reason=type(e).__name__ + ": " + str(e), request=self)
                 else:
                     if resp.status in self.success_codes:
+                        _otel_add_request_event(
+                            request=self,
+                            attempt=attempt + 1,
+                            duration_s=time.time() - attempt_start,
+                            status=resp.status,
+                            retrying=False,
+                        )
                         yield resp
                         return
 
                     assert resp.reason is not None
                     reason = repr(resp.reason)
                     error = RequestFailure(reason=reason, request=self, status=resp.status)
+                    _otel_add_request_event(
+                        request=self,
+                        attempt=attempt + 1,
+                        duration_s=time.time() - attempt_start,
+                        status=resp.status,
+                        retrying=resp.status in self.retry_codes,
+                    )
                     if resp.status not in self.retry_codes:
                         if resp.status in self.failure_exceptions:
                             raise self.failure_exceptions[resp.status]
